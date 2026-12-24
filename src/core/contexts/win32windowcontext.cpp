@@ -11,6 +11,7 @@
 #include <QtCore/QDateTime>
 #include <QtCore/QHash>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QScopedValueRollback>
 #include <QtCore/QTimer>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPainter>
@@ -534,7 +535,16 @@ namespace QWK {
                     // https://github.com/qt/qtbase/blob/e26a87f1ecc40bc8c6aa5b889fce67410a57a702/src/plugins/platforms/windows/qwindowscontext.cpp#L1546
                     // Qt needs to refer to the WM_NCCALCSIZE message data that hasn't been
                     // processed, so we have to process it after Qt acquires the initial data.
-                    if (lastMessageContext) {
+                    //
+                    // Only handle the managed window's own message. While its hooked window
+                    // procedure is on the stack, Qt may lay out the widgets synchronously (e.g.
+                    // when Windows maximizes or restores the window on a caption double-click,
+                    // Win+Up or snapping) and native child windows then receive WM_NCCALCSIZE
+                    // too. They must keep the default handling, otherwise they get the top-level
+                    // frame adjustments and their client area is shifted.
+                    // See https://github.com/stdware/qwindowkit/issues/256
+                    if (lastMessageContext &&
+                        reinterpret_cast<HWND>(lastMessageContext->windowId()) == msg->hwnd) {
                         LRESULT res;
                         if (lastMessageContext->nonClientCalcSizeHandler(
                                 msg->hwnd, msg->message, msg->wParam, msg->lParam, &res)) {
@@ -646,10 +656,9 @@ namespace QWK {
             return ::CallWindowProcW(g_qtWindowProc, hWnd, message, wParam, lParam);
         }
 
-        WindowsNativeEventFilter::lastMessageContext = ctx;
-        const auto &contextCleaner = qScopeGuard([]() {
-            WindowsNativeEventFilter::lastMessageContext = nullptr; //
-        });
+        // Nested window messages must preserve the context of the outer dispatch.
+        const QScopedValueRollback<Win32WindowContext *> contextGuard(
+            WindowsNativeEventFilter::lastMessageContext, ctx);
 
         // Since Qt does the necessary processing of the WM_NCCALCSIZE message, we need to
         // forward it right away and process it in our native event filter.
@@ -1375,15 +1384,45 @@ namespace QWK {
                 // are sent by ourselves.
                 return kMessageTag.wParam;
             }
-            const quint64 keyState = getKeyState();
-            if ((myMsg >= WM_NCXBUTTONDOWN) && (myMsg <= WM_NCXBUTTONDBLCLK)) {
-                const auto xButtonMask = GET_XBUTTON_WPARAM(wParam);
-                return MAKEWPARAM(keyState, xButtonMask);
+            const WPARAM keyState = getKeyState();
+            const auto buttonState = [keyState](WPARAM button, bool pressed) {
+                return pressed ? (keyState | button) : (keyState & ~button);
+            };
+            // The queued transition specifies the button state even after the physical state
+            // changes.
+            switch (myMsg) {
+                case WM_NCLBUTTONDOWN:
+                case WM_NCLBUTTONDBLCLK:
+                case WM_NCPOINTERDOWN:
+                    return buttonState(MK_LBUTTON, true);
+                case WM_NCLBUTTONUP:
+                case WM_NCPOINTERUP:
+                    return buttonState(MK_LBUTTON, false);
+                case WM_NCRBUTTONDOWN:
+                case WM_NCRBUTTONDBLCLK:
+                    return buttonState(MK_RBUTTON, true);
+                case WM_NCRBUTTONUP:
+                    return buttonState(MK_RBUTTON, false);
+                case WM_NCMBUTTONDOWN:
+                case WM_NCMBUTTONDBLCLK:
+                    return buttonState(MK_MBUTTON, true);
+                case WM_NCMBUTTONUP:
+                    return buttonState(MK_MBUTTON, false);
+                case WM_NCXBUTTONDOWN:
+                case WM_NCXBUTTONDBLCLK:
+                case WM_NCXBUTTONUP: {
+                    const auto xButton = GET_XBUTTON_WPARAM(wParam);
+                    WPARAM button = 0;
+                    if (xButton == XBUTTON1) {
+                        button = MK_XBUTTON1;
+                    } else if (xButton == XBUTTON2) {
+                        button = MK_XBUTTON2;
+                    }
+                    return MAKEWPARAM(buttonState(button, myMsg != WM_NCXBUTTONUP), xButton);
+                }
+                default:
+                    return keyState;
             }
-            if (myMsg == WM_NCPOINTERDOWN) {
-                return keyState | MK_LBUTTON;
-            }
-            return keyState;
         }();
         const auto lParamNew = [myMsg, lParam, hWnd]() -> LPARAM {
             if (myMsg == WM_NCMOUSELEAVE) {
@@ -1799,16 +1838,9 @@ namespace QWK {
                 QPoint qtScenePos = QHighDpi::fromNativeLocalPosition(point2qpoint(nativeLocalPos),
                                                                       m_windowHandle.data());
 
-                int frameSize = getResizeBorderThickness(hWnd);
-
                 bool isFixedWidth = isHostWidthFixed();
                 bool isFixedHeight = isHostHeightFixed();
                 bool isFixedSize = isHostSizeFixed();
-                bool isInLeftBorder = nativeLocalPos.x <= frameSize;
-                bool isInTopBorder = nativeLocalPos.y <= frameSize;
-                bool isInRightBorder = nativeLocalPos.x > clientWidth - frameSize;
-                bool isInBottomBorder = nativeLocalPos.y > clientHeight - frameSize;
-                bool isInTitleBar = isInTitleBarDraggableArea(qtScenePos);
                 WindowAgentBase::SystemButton sysButtonType = WindowAgentBase::Unknown;
                 bool isInCaptionButtons = isInSystemButtons(qtScenePos, &sysButtonType);
                 static constexpr bool dontOverrideCursor = false; // ### TODO
@@ -1821,44 +1853,42 @@ namespace QWK {
                     // the user to be able to resize the window with the top or right window border,
                     // this is also the normal behavior of a native Win32 window (but only when the
                     // window is not maximized/fullscreen/minimized, of course).
-                    if (isWindowNoState(hWnd)) {
-                        static constexpr const quint8 kBorderSize = 2;
-                        bool isTop = nativeLocalPos.y <= kBorderSize;
-                        bool isLeft = nativeLocalPos.x <= kBorderSize;
-                        bool isRight = nativeLocalPos.x > clientWidth - kBorderSize;
-                        if (isTop || isLeft || isRight) {
-                            if (isFixedSize || dontOverrideCursor) {
-                                // The user doesn't want the window to be resized, so we tell
-                                // Windows we are in the client area so that the controls beneath
-                                // the mouse cursor can still be hovered or clicked.
-                                *result = isInTitleBar ? HTCAPTION : HTCLIENT;
-                            } else {
-                                if (isTop) {
-                                    if (isLeft) {
-                                        if (isFixedWidth) {
-                                            *result = HTTOP;
-                                        } else if (isFixedHeight) {
-                                            *result = HTLEFT;
-                                        } else {
-                                            *result = HTTOPLEFT;
-                                        }
-                                    } else if (isRight) {
-                                        if (isFixedWidth) {
-                                            *result = HTTOP;
-                                        } else if (isFixedHeight) {
-                                            *result = HTRIGHT;
-                                        } else {
-                                            *result = HTTOPRIGHT;
-                                        }
+                    static constexpr const quint8 kBorderSize = 2;
+                    bool isTop = nativeLocalPos.y <= kBorderSize;
+                    bool isLeft = nativeLocalPos.x <= kBorderSize;
+                    bool isRight = nativeLocalPos.x > clientWidth - kBorderSize;
+                    if ((isTop || isLeft || isRight) && isWindowNoState(hWnd)) {
+                        if (isFixedSize || dontOverrideCursor) {
+                            // The user doesn't want the window to be resized, so we tell
+                            // Windows we are in the client area so that the controls beneath
+                            // the mouse cursor can still be hovered or clicked.
+                            *result = HTCLIENT;
+                        } else {
+                            if (isTop) {
+                                if (isLeft) {
+                                    if (isFixedWidth) {
+                                        *result = HTTOP;
+                                    } else if (isFixedHeight) {
+                                        *result = HTLEFT;
                                     } else {
-                                        *result = isFixedHeight ? HTBORDER : HTTOP;
+                                        *result = HTTOPLEFT;
+                                    }
+                                } else if (isRight) {
+                                    if (isFixedWidth) {
+                                        *result = HTTOP;
+                                    } else if (isFixedHeight) {
+                                        *result = HTRIGHT;
+                                    } else {
+                                        *result = HTTOPRIGHT;
                                     }
                                 } else {
-                                    if (isFixedWidth) {
-                                        *result = HTBORDER;
-                                    } else {
-                                        *result = isLeft ? HTLEFT : HTRIGHT;
-                                    }
+                                    *result = isFixedHeight ? HTBORDER : HTTOP;
+                                }
+                            } else {
+                                if (isFixedWidth) {
+                                    *result = HTBORDER;
+                                } else {
+                                    *result = isLeft ? HTLEFT : HTRIGHT;
                                 }
                             }
                         }
@@ -1896,6 +1926,14 @@ namespace QWK {
                     }
                     return true;
                 }
+
+                int frameSize = getResizeBorderThickness(hWnd);
+                bool isInLeftBorder = nativeLocalPos.x <= frameSize;
+                bool isInTopBorder = nativeLocalPos.y <= frameSize;
+                bool isInRightBorder = nativeLocalPos.x > clientWidth - frameSize;
+                bool isInBottomBorder = nativeLocalPos.y > clientHeight - frameSize;
+                bool isInTitleBar = isInTitleBarDraggableArea(qtScenePos);
+
                 // OK, we are not inside any chrome buttons, try to find out which part of the
                 // window are we hitting.
 
